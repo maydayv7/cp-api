@@ -70,7 +70,7 @@ export interface FetchRetryEventPayload extends CPEventPayload {
  * | `cache:hit`      | A cached value was returned without a network call.  |
  * | `cache:miss`     | No cached value was found; a fetch will follow.      |
  * | `rateLimit:wait` | A caller is queued waiting for a rate-limit token.   |
- * | `rateLimit:hit`  | A rate-limit token was granted / consumed.           |
+ * | `rateLimit:hit`  | No token was available on the first attempt.         |
  */
 export interface CPEventMap {
   "fetch:start": CPEventPayload;

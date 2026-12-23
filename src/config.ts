@@ -105,6 +105,11 @@ function validateConfig(config: GlobalConfig): void {
     if (!proxy.hostname) throw new TypeError("http.proxy must include a host");
   }
   if (
+    config.rateLimit.tryAcquire != null &&
+    typeof config.rateLimit.tryAcquire !== "function"
+  )
+    throw new TypeError("rateLimit.tryAcquire must be a function or null");
+  if (
     config.rateLimit.maxWaitMs !== undefined &&
     (!Number.isFinite(config.rateLimit.maxWaitMs) ||
       config.rateLimit.maxWaitMs < 0)
@@ -118,7 +123,12 @@ function validateConfig(config: GlobalConfig): void {
         limit.requestsPerSecond,
         `rateLimit.platforms.${platform}.requestsPerSecond`,
       );
-    if (limit.burst !== undefined)
-      positive(limit.burst, `rateLimit.platforms.${platform}.burst`);
+    if (
+      limit.burst !== undefined &&
+      (!Number.isFinite(limit.burst) || limit.burst < 1)
+    )
+      throw new TypeError(
+        `rateLimit.platforms.${platform}.burst must be at least 1`,
+      );
   }
 }

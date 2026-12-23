@@ -35,18 +35,44 @@ export type RateLimitOnExceeded = "wait" | "throw" | "skip";
 export interface PlatformRateLimitConfig {
   /** Requests per second allowed */
   requestsPerSecond?: number;
-  /** Max burst requests before rate limiting kicks in */
+  /** Max burst requests before rate limiting kicks in (minimum: 1) */
   burst?: number;
 }
+
+/** The effective quota for a single platform, shared by all SDK processes. */
+export interface RateLimitRule {
+  readonly platform: Lowercase<Platform>;
+  readonly requestsPerSecond: number;
+  readonly burst: number;
+  readonly strategy: RateLimitStrategy;
+}
+
+export type RateLimitDecision =
+  { allowed: true } | { allowed: false; retryAfterMs: number };
+
+/**
+ * Atomically consume one token for the supplied platform and rule. On denial,
+ * leave the quota unchanged and return a positive, finite `retryAfterMs`.
+ * A rejected promise or invalid decision stops the request under every policy.
+ */
+export type TryAcquire = (rule: RateLimitRule) => Promise<RateLimitDecision>;
 
 export interface RateLimitConfig {
   /** Enable rate limiting (default: true) */
   enabled: boolean;
+  /** Replaces the local limiter for each HTTP attempt. Pass null to restore it. */
+  tryAcquire?: TryAcquire | null;
   /** Algorithm to use (default: 'token-bucket') */
   strategy?: RateLimitStrategy;
-  /** What to do when rate limit is hit (default: 'wait') */
+  /**
+   * On denial, wait for a token (default), throw a RateLimitError immediately
+   * ('throw'), or send the request without a token ('skip').
+   */
   onRateLimit?: RateLimitOnExceeded;
-  /** Maximum time to wait in ms before giving up (default: 30000) */
+  /**
+   * Maximum wait in ms (default: 30000). Zero allows one shared quota check
+   * without queuing. In that case, set a timeout on the backend operation.
+   */
   maxWaitMs?: number;
   /** Per-platform overrides */
   platforms?: {
@@ -165,6 +191,8 @@ export interface HealthResult {
   latencyMs: number;
   timestamp: Date;
   error?: string;
+  /** No HTTP probe was sent, so reachability is unknown. */
+  skipped?: "rate-limited" | "limiter-error";
 }
 
 export interface RatingProgressResult {

@@ -75,4 +75,14 @@ describe("Configuration", () => {
       configure({ http: { proxy: "socks://localhost:1080" } }),
     ).toThrow(TypeError);
   });
+
+  it("requires capacity for one token with either limiter", () => {
+    for (const tryAcquire of [null, async () => ({ allowed: true as const })]) {
+      expect(() =>
+        configure({
+          rateLimit: { tryAcquire, platforms: { codeforces: { burst: 0.5 } } },
+        }),
+      ).toThrow("burst must be at least 1");
+    }
+  });
 });

@@ -59,7 +59,7 @@ export interface HttpClientConfig {
    * Optional rate limiter to throttle outbound requests
    * When provided, `acquire()` is called before every request attempt
    */
-  rateLimiter?: RateLimiter;
+  rateLimiter?: Pick<RateLimiter, "acquire">;
   /** Platform name used in events and logs */
   platform?: string;
 }
@@ -123,7 +123,7 @@ export class HttpClient {
   private readonly axiosInstance: AxiosInstance;
   private readonly maxRetries: number;
   private readonly retryDelay: number;
-  private readonly rateLimiter: RateLimiter | undefined;
+  private readonly rateLimiter: HttpClientConfig["rateLimiter"];
   private readonly platform: string;
 
   constructor(config: HttpClientConfig = {}) {

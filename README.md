@@ -14,7 +14,7 @@ Scraping and aggregating competitive programming data is notoriously fragmented.
 - **🌐 Universal Support**: Natively supports **Codeforces**, **AtCoder**, **LeetCode**, and **CodeChef**.
 - **🚀 Unified API**: Fetch aggregated upcoming contests, compare users across platforms, and get unified analytics.
 - **🛡️ Production-Grade Resilience**: Built-in HTTP client with exponential backoff, jitter, and automatic retry on 429/502/503/504.
-- **🚦 Intelligent Rate Limiting**: Token-bucket rate limiting configurable per-platform to never get IP-banned.
+- **🚦 Intelligent Rate Limiting**: Token-bucket rate limiting configurable per-platform to never get IP-banned, and also share them across processes.
 - **⚡ Blazing Fast Cache**: Built-in LRU caching for all endpoints to minimize network overhead.
 - **📄 Problem Content**: Parse sanitized statements, I/O specifications, constraints, and samples from Codeforces and AtCoder.
 - **📊 Analytics Engine**: Compute common solved problems, rating progress, and tag/difficulty distributions on the fly.
@@ -61,6 +61,31 @@ cp.configure({
   logging: { enabled: true, level: "warn" },
 });
 ```
+
+### Shared Rate Limiting
+
+Each process tracks its own limits by default. Workers that share an IP address can use `rateLimit.tryAcquire` to check the same per-platform quota.
+
+```typescript
+cp.configure({
+  rateLimit: {
+    async tryAcquire(rule) {
+      const retryAfterMs = await takeToken(rule);
+      return retryAfterMs === 0
+        ? { allowed: true }
+        : { allowed: false, retryAfterMs };
+    },
+  },
+});
+```
+
+Your `takeToken` helper applies the platform's `requestsPerSecond`, `burst`, and
+`strategy` in a shared store like Redis. In this example, it returns `0` after
+atomically consuming one token or a positive retry delay in milliseconds.
+
+CP-API checks the quota before each HTTP attempt, including retries and new pages.
+Cache hits use no tokens. By default, CP-API waits `retryAfterMs` and checks again
+until it reaches `maxWaitMs`. Set `tryAcquire: null` to restore local limits.
 
 ## 🚀 Quick Start
 
@@ -133,6 +158,7 @@ browser-verification protection to server-side requests; CP-API detects known
 challenge pages and throws `ProblemContentAccessError` instead of reporting a
 misleading parsing failure. Codeforces accepts an optional custom fetcher when
 the caller needs to obtain the public HTML through another transport.
+Custom fetchers handle their own rate limiting.
 
 ## 🧩 Deep-Dive Platform APIs
 
@@ -173,12 +199,15 @@ the complete requested time range has been collected.
 
 ## 🩺 System Health & Observability
 
-Ensure all platforms are reachable before running batch jobs:
+Check platform availability before running batch jobs:
 
 ```typescript
 const health = await cp.health.check();
-console.log(health.filter((h) => !h.reachable)); // Find downed platforms
+console.log(health.filter((h) => !h.skipped && !h.reachable));
 ```
+
+With shared rate limiting, health checks try once without queuing.
+A `skipped` value of `"rate-limited"` or `"limiter-error"` means CP-API couldn't send the probe.
 
 Listen to internal events for logging:
 

@@ -1,7 +1,7 @@
 import { getConfig } from "../config";
 import type { HealthPlatform, HealthResult } from "../types";
 import { HttpClient } from "../utils/httpClient";
-import { parseProxy } from "../utils/platformHttpClient";
+import { getSharedRateLimiter, parseProxy } from "../utils/platformHttpClient";
 
 // TYPES
 
@@ -233,8 +233,8 @@ const ALL_PLATFORMS: HealthPlatform[] = [
 /**
  * **Health** - lightweight connectivity probes for all supported CP platforms
  *
- * Every check fires a minimal real HTTP request, measures the round-trip
- * latency, and returns a structured {@link HealthResult}. All checks run in
+ * Each probe measures the round-trip latency of a minimal HTTP request.
+ * The shared limiter can skip a probe before dispatch. All checks run in
  * parallel via `Promise.all`; errors are caught internally so one failing
  * platform never masks the results of the others.
  *
@@ -250,7 +250,7 @@ const ALL_PLATFORMS: HealthPlatform[] = [
  *
  * // Check all platforms at once:
  * const results = await health.check();
- * results.forEach(r => console.log(r.platform, r.reachable ? '✓' : '✗'));
+ * results.forEach(r => console.log(r.platform, r.skipped ?? r.reachable));
  * ```
  */
 export class Health {
@@ -260,8 +260,8 @@ export class Health {
    *
    * Checks are executed in parallel with a per-check timeout of
    * {@link HEALTH_TIMEOUT_MS} ms (8 s). A check that times out or throws an
-   * error still returns a {@link HealthResult} with `reachable: false` and an
-   * `error` description - it never rejects the returned Promise.
+   * error returns a {@link HealthResult} with `reachable: false` and an `error`
+   * description. A `skipped` result means reachability is unknown.
    *
    * @param platform Optional. One of `'CODEFORCES'`, `'ATCODER'`,
    *                 `'CODECHEF'`, or `'LEETCODE'`. Omit to check all.
@@ -274,19 +274,42 @@ export class Health {
    *
    * // All platforms
    * const all = await health.check();
-   * const down = all.filter(r => !r.reachable);
+   * const down = all.filter(r => !r.skipped && !r.reachable);
    * ```
    */
   async check(platform?: HealthPlatform): Promise<HealthResult[]> {
     const targets: HealthPlatform[] = platform ? [platform] : ALL_PLATFORMS;
 
-    // Run all checks concurrently. Each checker catches its own errors, so
-    // Promise.all (not allSettled) is safe and gives us proper typing.
-    return Promise.all(targets.map((p) => CHECKERS[p]()));
+    return Promise.all(targets.map(checkPlatform));
   }
 }
 
 // UTILITIES
+
+/** Skip the probe when the shared limiter denies a token or cannot be reached. */
+async function checkPlatform(platform: HealthPlatform): Promise<HealthResult> {
+  const limiter = getSharedRateLimiter(
+    platform.toLowerCase() as Lowercase<HealthPlatform>,
+  );
+  if (!limiter) return CHECKERS[platform]();
+
+  const timestamp = new Date();
+  let skipped: HealthResult["skipped"];
+  try {
+    if (await limiter.tryOnce(HEALTH_TIMEOUT_MS)) return CHECKERS[platform]();
+    skipped = "rate-limited";
+  } catch {
+    skipped = "limiter-error";
+  }
+  return {
+    platform,
+    timestamp,
+    latencyMs: Date.now() - timestamp.getTime(),
+    reachable: false,
+    skipped,
+    error: "Shared rate limiter prevented the health check",
+  };
+}
 
 /**
  * Extract a concise human-readable message from an unknown thrown value

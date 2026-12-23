@@ -22,11 +22,14 @@ import { emitEvent } from "./events";
  */
 export class RateLimitError extends Error {
   public readonly waitedMs: number;
+  /** Delay suggested by the shared backend when it explicitly denied a token. */
+  public readonly retryAfterMs?: number;
 
-  constructor(message: string, waitedMs = 0) {
+  constructor(message: string, waitedMs = 0, retryAfterMs?: number) {
     super(message);
     this.name = "RateLimitError";
     this.waitedMs = waitedMs;
+    this.retryAfterMs = retryAfterMs;
     // Restore prototype chain for instanceof checks in transpiled code.
     Object.setPrototypeOf(this, new.target.prototype);
   }

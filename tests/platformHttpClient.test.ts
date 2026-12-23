@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCache } from "../src/cache";
+import { cachedFetch, clearCache } from "../src/cache";
 import { configure, resetConfig } from "../src/config";
 import { CodeChef } from "../src/platforms/codechef";
 import { LeetCode } from "../src/platforms/leetcode";
@@ -73,6 +73,91 @@ describe("platform HTTP clients", () => {
     const original = getPlatformHttpClient("atcoder");
     configure({ http: { timeout: 1234 } });
     expect(getPlatformHttpClient("atcoder")).not.toBe(original);
+  });
+
+  it("charges each HTTP attempt once, including retries, but skips cache hits", async () => {
+    let requests = 0;
+    const origin = await listen((_request, response) => {
+      requests++;
+      if (requests === 1) {
+        response.statusCode = 429;
+        response.setHeader("Retry-After", "0");
+      }
+      response.end("ok");
+    });
+    const tryAcquire = vi.fn().mockResolvedValue({ allowed: true });
+    configure({
+      rateLimit: { tryAcquire, onRateLimit: "throw" },
+      http: { maxRetries: 1 },
+    });
+    const fetcher = () => getPlatformHttpClient("codeforces").get(origin);
+    await Promise.all([
+      cachedFetch("cf:test", fetcher),
+      cachedFetch("cf:test", fetcher),
+    ]);
+    await cachedFetch("cf:test", fetcher);
+
+    expect(requests).toBe(2);
+    expect(tryAcquire).toHaveBeenCalledTimes(2);
+    expect(tryAcquire).toHaveBeenCalledWith({
+      platform: "codeforces",
+      strategy: "token-bucket",
+      requestsPerSecond: 0.5,
+      burst: 1,
+    });
+  });
+
+  it("blocks dispatch on denial or storage failure and respects callback replacement", async () => {
+    let requests = 0;
+    const origin = await listen((_request, response) => {
+      requests++;
+      response.end("ok");
+    });
+    const deny = vi
+      .fn()
+      .mockResolvedValue({ allowed: false, retryAfterMs: 1000 });
+    const fail = vi.fn().mockRejectedValue(new Error("store offline"));
+    configure({ rateLimit: { tryAcquire: deny, onRateLimit: "throw" } });
+    const fetcher = () => getPlatformHttpClient("codeforces").get(origin);
+    await expect(fetcher()).rejects.toBeInstanceOf(RateLimitError);
+    configure({ rateLimit: { tryAcquire: fail } });
+    await expect(fetcher()).rejects.toThrow("store offline");
+    expect(requests).toBe(0);
+    expect(deny).toHaveBeenCalledOnce();
+    expect(fail).toHaveBeenCalledOnce();
+
+    configure({ rateLimit: { enabled: false } });
+    await fetcher();
+    expect(fail).toHaveBeenCalledOnce();
+    configure({ rateLimit: { enabled: true, tryAcquire: null } });
+    await fetcher();
+    await expect(fetcher()).rejects.toBeInstanceOf(RateLimitError);
+    expect(requests).toBe(2);
+  });
+
+  it("distinguishes skipped probes from an unreachable platform", async () => {
+    const get = vi.spyOn(HttpClient.prototype, "get").mockResolvedValue([]);
+    const post = vi
+      .spyOn(HttpClient.prototype, "post")
+      .mockResolvedValue({ data: {} });
+    configure({
+      rateLimit: {
+        tryAcquire: async ({ platform }) => {
+          if (platform === "codeforces")
+            return { allowed: false, retryAfterMs: 1000 };
+          if (platform === "codechef") throw new Error("store offline");
+          return { allowed: true };
+        },
+      },
+    });
+    await expect(new Health().check()).resolves.toMatchObject([
+      { platform: "CODEFORCES", reachable: false, skipped: "rate-limited" },
+      { platform: "ATCODER", reachable: true },
+      { platform: "CODECHEF", reachable: false, skipped: "limiter-error" },
+      { platform: "LEETCODE", reachable: true },
+    ]);
+    expect(get).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledOnce();
   });
 
   it("retries transient responses through the shared HTTP client", async () => {

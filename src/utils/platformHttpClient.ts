@@ -3,27 +3,31 @@
  * @description Manages configured HTTP clients for CP-API platforms
  *
  * Each platform gets one process-local {@link HttpClient} and, when enabled,
- * one {@link RateLimiter}. Clients are created lazily and rebuilt whenever the
+ * one local or shared rate limiter. Clients are created lazily and rebuilt when
  * relevant global HTTP or rate-limit configuration changes. Rebuilding also
  * destroys the previous limiter so its refill timer and waiting queue do not
  * outlive the client that owns it.
  */
 
 import { getConfig } from "../config";
+import type { RateLimitRule, TryAcquire } from "../types";
 import { HttpClient } from "./httpClient";
 import { RateLimiter } from "./rateLimiter";
+import { SharedRateLimiter } from "./sharedRateLimiter";
 
 /** Platform keys supported by the global rate-limit configuration */
-export type HttpPlatform = "codeforces" | "atcoder" | "codechef" | "leetcode";
+export type HttpPlatform = RateLimitRule["platform"];
 
 /** Cached client state used to detect configuration changes */
 type ClientEntry = {
   /** Serialized HTTP and platform rate-limit configuration */
   signature: string;
+  /** Functions are omitted from the serialized signature. */
+  tryAcquire?: TryAcquire;
   /** Shared HTTP client for this platform in the current process */
   client: HttpClient;
   /** Limiter owned by the client, if rate limiting is enabled */
-  limiter?: RateLimiter;
+  limiter?: RateLimiter | SharedRateLimiter;
 };
 
 /** Lazily populated process-local client registry */
@@ -36,6 +40,9 @@ const clients = new Map<HttpPlatform, ClientEntry>();
 function createClient(platform: HttpPlatform): ClientEntry {
   const config = getConfig();
   const platformLimit = config.rateLimit.platforms?.[platform];
+  const tryAcquire = config.rateLimit.enabled
+    ? (config.rateLimit.tryAcquire ?? undefined)
+    : undefined;
 
   // Only settings that affect the client belong in the identity signature
   const signature = JSON.stringify({
@@ -51,24 +58,29 @@ function createClient(platform: HttpPlatform): ClientEntry {
   });
 
   const existing = clients.get(platform);
-  if (existing?.signature === signature) return existing;
+  if (existing?.signature === signature && existing.tryAcquire === tryAcquire)
+    return existing;
 
   existing?.limiter?.destroy();
 
-  const limiter =
-    config.rateLimit.enabled && platformLimit?.requestsPerSecond
-      ? new RateLimiter({
-          platform,
-          requestsPerSecond: platformLimit.requestsPerSecond,
-          burst: platformLimit.burst,
-          strategy: config.rateLimit.strategy,
-          onRateLimit: config.rateLimit.onRateLimit,
-          maxWaitMs: config.rateLimit.maxWaitMs,
-        })
-      : undefined;
+  let limiter: ClientEntry["limiter"];
+  if (config.rateLimit.enabled && platformLimit?.requestsPerSecond) {
+    const options = {
+      platform,
+      requestsPerSecond: platformLimit.requestsPerSecond,
+      burst: platformLimit.burst,
+      strategy: config.rateLimit.strategy,
+      onRateLimit: config.rateLimit.onRateLimit,
+      maxWaitMs: config.rateLimit.maxWaitMs,
+    };
+    limiter = tryAcquire
+      ? new SharedRateLimiter({ ...options, tryAcquire })
+      : new RateLimiter(options);
+  }
 
   const entry: ClientEntry = {
     signature,
+    tryAcquire,
     limiter,
     client: new HttpClient({
       platform,
@@ -107,6 +119,14 @@ export function parseProxy(proxy?: string) {
  */
 export function getPlatformHttpClient(platform: HttpPlatform): HttpClient {
   return createClient(platform).client;
+}
+
+/** Health probes share the platform quota and cancellation lifecycle. */
+export function getSharedRateLimiter(platform: HttpPlatform) {
+  const { rateLimit } = getConfig();
+  if (!rateLimit.enabled || !rateLimit.tryAcquire) return undefined;
+  const { limiter } = createClient(platform);
+  return limiter instanceof SharedRateLimiter ? limiter : undefined;
 }
 
 /**
